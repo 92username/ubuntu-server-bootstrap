@@ -1,0 +1,32 @@
+name: Check installer
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bash syntax
+        run: bash -n install.sh
+      - name: ShellCheck
+        run: shellcheck install.sh
+      - name: Unit tests
+        run: python3 -m unittest discover -s tests -v
+  install:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fresh Ubuntu package integration test
+        run: docker run --name bootstrap-test -v "$PWD:/work:ro" ubuntu:24.04 bash /work/install.sh --no-color --skip-services
+      - name: Collect reports
+        if: always()
+        run: docker cp bootstrap-test:/var/log/ubuntu-server-bootstrap ./integration-logs || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: installation-logs
+          path: integration-logs/
