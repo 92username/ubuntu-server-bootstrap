@@ -21,6 +21,12 @@ class InstallerTests(unittest.TestCase):
             'htop', 'btop', 'lm-sensors', 'smartmontools', 'tmux', 'jq', 'rsync',
             'USB Utils', 'ethtool', 'iotop', 'ncdu', 'iperf3'])
 
+    def test_restricted_updates_preserve_other_repository_indexes(self):
+        lines = [line for line in SCRIPT.read_text().splitlines() if 'Dir::Etc::sourcelist=' in line]
+        self.assertEqual(len(lines), 2)
+        for line in lines:
+            self.assertIn('APT::Get::List-Cleanup=0', line)
+
     def test_help_is_side_effect_free(self):
         result = subprocess.run(['bash', str(SCRIPT), '--help'], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -71,6 +77,22 @@ class InstallerTests(unittest.TestCase):
             self.assertIn('STATUS=FALHOU', result.stdout)
             self.assertIn('serviço ssh falhou', result.stdout)
 
+    def test_log_write_failure_is_not_success(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pathlib.Path(directory, 'install.log').symlink_to('/dev/full')
+            result = self.bash(f'''LOG_DIR={directory}; mkdir -p "$LOG_DIR/steps"; STEP_NUMBER=1;
+                run_step test true; printf 'RESULT=%s' "$?"''')
+            self.assertNotIn('RESULT=0', result.stdout)
+
+    def test_report_write_failure_is_not_success(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pathlib.Path(directory, 'results.tsv').symlink_to('/dev/full')
+            result = self.bash(f'''LOG_DIR={directory}; START_SECONDS=$SECONDS; START_DATE=test;
+                for i in "${{!APP_NAMES[@]}}"; do record "$i" OK verified; done;
+                finalize 0''')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn('Instalação concluída.', result.stdout)
+
     def test_summary_contains_every_app_and_elapsed(self):
         with tempfile.TemporaryDirectory() as directory:
             result = self.bash(f'''LOG_DIR={directory}; START_SECONDS=$SECONDS; START_DATE=test;
@@ -85,7 +107,7 @@ class InstallerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             result = self.bash(f'''LOG_DIR={directory}; START_SECONDS=$SECONDS; START_DATE=test;
                 CURRENT_STEP='network'; record 5 OK verified; finalize 143''')
-            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.returncode, 143)
             self.assertIn('1/22 OK; 21 falhas', result.stdout)
             failed = pathlib.Path(directory, 'failed-apps.log').read_text()
             self.assertIn('network (exit=143)', failed)

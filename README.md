@@ -80,7 +80,9 @@ Uma falha individual não impede os demais aplicativos. Falhas nas dependências
 Códigos de saída:
 
 - `0`: todos os 22 itens passaram nas verificações aplicáveis.
-- `1`: instalação incompleta, serviço/teste falhou ou execução interrompida após iniciar os logs.
+- `1`: instalação incompleta ou serviço/teste falhou.
+- `74`: falha de escrita nos logs/relatórios (por exemplo, disco cheio).
+- `130` / `143`: execução interrompida por SIGINT / SIGTERM após iniciar os logs.
 - `2`: uso inválido, falta de root, SO incompatível, outro instalador ativo ou diretório de logs já existente.
 
 ## Segurança e decisões intencionais

@@ -22,6 +22,11 @@ usage() {
 say() { printf '%b%s%b\n' "$CYAN" "$*" "$RESET"; }
 warn() { printf '%bAVISO: %s%b\n' "$YELLOW" "$*" "$RESET"; }
 
+log_failure() {
+    printf 'ERRO: falha ao gravar logs em %s. Verifique espaço/permissões.\n' "$LOG_DIR" >&2
+    exit 74
+}
+
 # Capture stdout and stderr together: APT frequently prints errors to stdout.
 # The complete failed step, not a guessed one-line cause, is the authoritative diagnostic.
 run_step() {
@@ -31,14 +36,15 @@ run_step() {
     LAST_LOG="$LOG_DIR/steps/$(printf '%04d' "$STEP_NUMBER").log"
     STEP_NUMBER=$((STEP_NUMBER + 1))
     say "→ $title"
-    printf '\n[%s] %s\n' "$(date --iso-8601=seconds)" "$title" >> "$LOG_DIR/install.log"
+    printf '\n[%s] %s\n' "$(date --iso-8601=seconds)" "$title" >> "$LOG_DIR/install.log" || log_failure
+    : > "$LAST_LOG" || log_failure
     "$@" > "$LAST_LOG" 2>&1
     rc=$?
     LAST_RC=$rc
-    cat "$LAST_LOG" >> "$LOG_DIR/install.log"
+    cat "$LAST_LOG" >> "$LOG_DIR/install.log" || log_failure
     if ((rc != 0)); then
-        printf '\n[%s] %s (exit=%s) — %s\n' "$(date --iso-8601=seconds)" "$title" "$rc" "$LAST_LOG" >> "$LOG_DIR/errors.log"
-        cat "$LAST_LOG" >> "$LOG_DIR/errors.log"
+        printf '\n[%s] %s (exit=%s) — %s\n' "$(date --iso-8601=seconds)" "$title" "$rc" "$LAST_LOG" >> "$LOG_DIR/errors.log" || log_failure
+        cat "$LAST_LOG" >> "$LOG_DIR/errors.log" || log_failure
         warn "$title falhou (exit=$rc). Diagnóstico: $LAST_LOG"
         return "$rc"
     fi
@@ -121,10 +127,9 @@ service_check() {
     systemctl enable --now "$1" && systemctl is-active --quiet "$1" && systemctl is-enabled --quiet "$1"
 }
 
-finalize() {
+write_reports() (
+    set -e
     local original_rc=$1 index status reason version elapsed hours minutes seconds failures=0 success=0
-    ((FINALIZED)) && return
-    FINALIZED=1
     elapsed=$((SECONDS - START_SECONDS))
     hours=$((elapsed / 3600)); minutes=$((elapsed % 3600 / 60)); seconds=$((elapsed % 60))
     printf 'aplicativo\tstatus\tversao\tmotivo\n' > "$LOG_DIR/results.tsv"
@@ -151,13 +156,31 @@ finalize() {
         printf 'Resultado: %s/22 OK; %s falhas.\n' "$success" "$failures"
         printf 'Logs: %s\n' "$LOG_DIR"
     } >> "$LOG_DIR/summary.log"
-    cat "$LOG_DIR/summary.log"
+)
+
+finalize() {
+    local original_rc=$1 report_rc index failures=0
+    ((FINALIZED)) && return
+    FINALIZED=1
+    # Call outside a conditional: the report subshell must honor errexit on every write.
+    write_reports "$original_rc"
+    report_rc=$?
+    if ((report_rc != 0)); then
+        printf 'ERRO: não foi possível gravar os relatórios em %s (exit=%s). Verifique espaço/permissões.\n' "$LOG_DIR" "$report_rc" >&2
+        trap - EXIT
+        exit 74
+    fi
+    for index in "${!APP_NAMES[@]}"; do
+        if [[ ${APP_STATUS[$index]:-FALHOU} != OK ]]; then failures=$((failures + 1)); fi
+    done
+    cat "$LOG_DIR/summary.log" || { trap - EXIT; exit 74; }
     if [[ -e /var/run/reboot-required ]]; then warn 'O Ubuntu recomenda reinicialização; o script não reinicia sozinho.'; fi
     warn 'Tailscale: autentique depois com sudo tailscale up. UFW: estado/regras preservados; não foi ativado por este script.'
     warn 'Docker: use sudo docker; grupo docker não alterado. Portas publicadas por Docker podem contornar o UFW.'
     if ((failures > 0 || original_rc != 0)); then
         printf '%bInstalação incompleta. Consulte failed-apps.log e errors.log.%b\n' "$RED" "$RESET"
         trap - EXIT
+        if ((original_rc != 0)); then exit "$original_rc"; fi
         exit 1
     fi
     printf '%bInstalação concluída.%b\n' "$GREEN" "$RESET"
@@ -195,7 +218,8 @@ main() {
     if [[ -e $LOG_DIR ]]; then printf 'Use um diretório de logs NOVO: %s\n' "$LOG_DIR" >&2; return 2; fi
     mkdir -p "$LOG_DIR/steps" || return 2
     LOG_DIR=$(cd "$LOG_DIR" && pwd -P)
-    : > "$LOG_DIR/install.log"; : > "$LOG_DIR/errors.log"
+    : > "$LOG_DIR/install.log" || return 2
+    : > "$LOG_DIR/errors.log" || return 2
     START_SECONDS=$SECONDS; START_DATE=$(date --iso-8601=seconds); STEP_NUMBER=1
     trap 'finalize "$?"' EXIT
     trap 'exit 130' INT
@@ -223,12 +247,12 @@ main() {
     fi
     # Update each external repository separately, isolating errors from each other.
     if ((docker_ready)); then
-        if ! run_step 'Atualizar índice Docker' apt-get "${APT_OPTIONS[@]}" -o APT::Update::Error-Mode=any -o Dir::Etc::sourcelist=sources.list.d/docker.sources -o Dir::Etc::sourceparts=- update; then
+        if ! run_step 'Atualizar índice Docker' apt-get "${APT_OPTIONS[@]}" -o APT::Update::Error-Mode=any -o APT::Get::List-Cleanup=0 -o Dir::Etc::sourcelist=sources.list.d/docker.sources -o Dir::Etc::sourceparts=- update; then
             docker_ready=0; docker_reason="Índice Docker indisponível; veja $LAST_LOG"
         fi
     fi
     if ((tailscale_ready)); then
-        if ! run_step 'Atualizar índice Tailscale' apt-get "${APT_OPTIONS[@]}" -o APT::Update::Error-Mode=any -o Dir::Etc::sourcelist=sources.list.d/tailscale.list -o Dir::Etc::sourceparts=- update; then
+        if ! run_step 'Atualizar índice Tailscale' apt-get "${APT_OPTIONS[@]}" -o APT::Update::Error-Mode=any -o APT::Get::List-Cleanup=0 -o Dir::Etc::sourcelist=sources.list.d/tailscale.list -o Dir::Etc::sourceparts=- update; then
             tailscale_ready=0; tailscale_reason="Índice Tailscale indisponível; veja $LAST_LOG"
         fi
     fi
